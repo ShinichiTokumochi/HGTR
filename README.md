@@ -1,13 +1,20 @@
 # HGTR: Hierarchical Granularity Transition Representation
 
-PDF論文 `HGTR___trial.pdf` で提案されている時系列データ向け階層的生成・推論フレームワークの PyTorch 実装です。
+PDF論文 `HGTR___trial.pdf` で提案されている時系列データ向け階層的生成モデルと、その **SGVB-ELBO + Gumbel-Softmax** による推論フレームワークの PyTorch 実装です。
 
 - 階層的離散潜在状態 `s_t^(i)` (層 `i = 0..h`、各層 `K(i)` クラスタ)
 - 階層的連続潜在ベクトル `z_t^(i)` (`d(0)=d0`, `d(i)=d0*2^(i-1)` for i>=1)
 - ニューラルデコーダ `f_θ(z_t)` で観測 `x_t` を生成（実数 / バイナリ両対応）
-- 推論側は VFE (Variational Free Energy) を最小化
-- 離散状態の事後分布 `q(S|X)` は CVM (Cluster Variation Method) により `q_C, q_H, q_V, q_N` で近似
-- CVM の周辺整合性ペナルティ `L_CVM` を加えた合計損失 `L = ~L_VFE + λ L_CVM` を最小化
+- 変分事後分布: `q(Z, S|X) = q(Z|X) q(S|Z)` で `q(s_t^(i)|·, z_t^(i))` は分析的な真の事後分布 (PDF 式(3))
+- 離散状態のサンプリングは **Gumbel-Softmax 緩和** (PDF 式(12)) で微分可能化
+  - 状態の組み合わせ爆発を回避し、CVM やメッセージパッシングを使わずに学習できる
+- 損失は ELBO の負符号 `-L_ELBO`、PDF 式(10) のキャンセルにより 3 項のみ:
+
+```
+L_ELBO(X) = E_q[log p(X|Z)]                           ... reconstruction
+          + H[q(Z|X)]                                  ... encoder Gaussian entropy
+          + Σ_t Σ_i log Σ_{s'} p(s'|·) p(z_t^(i)|s')   ... per-(t,i) log marginal
+```
 
 ## ディレクトリ構成
 
@@ -17,10 +24,10 @@ HGTR/
 │   └── __init__.py        # データの読み込み + 合成データ生成 + DataLoader
 ├── src/
 │   ├── __init__.py
-│   ├── utils.py           # Config / シード / デバイス / ckpt 保存・読込
-│   ├── model.py           # Encoder, Decoder, BeliefNetworks, GenerativeParams, HGTR
-│   ├── loss.py            # ~L_VFE と L_CVM
-│   ├── train.py           # Trainer (学習ループ + ログ + best/last 保存)
+│   ├── utils.py           # Config / シード / デバイス / τ アニーリング / ckpt 保存・読込
+│   ├── model.py           # Encoder, Decoder, GenerativeParams, HierarchicalGumbelSampler, HGTR
+│   ├── loss.py            # 式(11) の ELBO 3 項と total_loss = -ELBO
+│   ├── train.py           # Trainer (学習ループ + τ アニール + ログ + best/last 保存)
 │   └── infer.py           # 学習済みモデルでの推論 + 結果の NPZ/JSON 保存
 ├── run.py                 # CLI エントリポイント (synthetic / train / infer)
 ├── requirements.txt
@@ -45,7 +52,8 @@ HGTR/
 
 ### `src/utils.py`
 
-- `Config` (dataclass): `h`, `K_list`, `d0`, 各種隠れ次元、`lr`, `epochs`, `batch_size`, `lambda_cvm`, `data_type`, `feature_dim`, `seq_len`, `seed`, `device`, `out_dir` を保持
+- `Config` (dataclass): `h`, `K_list`, `d0`, 各種隠れ次元、`lr`, `epochs`, `batch_size`, `tau_start`, `tau_end`, `tau_anneal_rate`, `data_type`, `feature_dim`, `seq_len`, `seed`, `device`, `out_dir` を保持
+- `compute_tau(epoch, config)`: `tau(epoch) = max(tau_end, tau_start * exp(-rate*epoch))` で τ をアニーリング。`tau_anneal_rate` が `None` の場合は `epochs` から自動計算し、`epoch=epochs` でちょうど `tau_end` に到達
 - `set_seed`, `get_device`, `ensure_dir`
 - `save_checkpoint(path, model, config, extra)` / `load_checkpoint(path)`: モデル状態と設定をまとめて保存・復元
 
@@ -54,48 +62,46 @@ HGTR/
 | クラス | 役割 |
 | --- | --- |
 | `SequenceFeatureExtractor` | BiLSTM で `(B,T,D) -> (B,T,2H)` の特徴量 |
-| `Encoder` | `g_φ`: 各層 `i` の `μ̃_t^(i)`, `log σ̃_t^(i)²` を出力 (式(2)) |
+| `Encoder` | `g_φ`: 各層 `i` の `μ̃_t^(i)`, `log σ̃_t^(i)²` を出力 (PDF 式(4)) |
 | `Decoder` | `f_θ`: 連結 `z_t -> (μ_x, log σ_x²)` (real) か Bernoulli logits (binary) |
-| `BeliefNetworks` | `g_N, g_H, g_V, g_C` を束ね `q_N`, `q_H`, `q_V`, `q_C` を出力 |
-| `GenerativeParams` | `B*`, `A*`, `B^(i)`, `A^(i)`, `μ_k^(i)`, `log σ_k^(i)²` を学習可能パラメータとして保持 |
-| `HGTR` | 上記を統合し `forward(x) -> HGTROutput` |
+| `GenerativeParams` | `B*`, `A*`, `B^(i)`, `A^(i)` を logits、`μ_k^(i)`, `log σ_k^(i)²` を `nn.Parameter` で保持 |
+| `HierarchicalGumbelSampler` | 階層×時間の二重ループでソフトサンプル `ŝ_t^(i)` を生成し、`logsumexp(logits)` を log marginal として記録 |
+| `HGTR` | 上記を統合し `forward(x) -> HGTROutput`、`set_tau(τ)` で温度を更新可能 |
 
 `HGTROutput` の中身（テンソル形状）:
 - `mus`, `logvars`: 長さ `h+1` のリスト、各要素 `(B, T, d(i))`
 - `z`: 各層のリパラメータ化サンプル、`z_concat` は `(B, T, d_total)`
 - `decoded`: real なら `{'mu', 'logvar'}`、binary なら `{'logits'}`
-- `qN[i]`: `(B, T, K(i))`
-- `qH`: `(B, T-1, K(0), K(0))`、`dim=2` が `s_t^(0)`、`dim=3` が `s_{t-1}^(0)`
-- `qV[i-1]`: `(B, K(i), K(i-1))`、`dim=1` が子層、`dim=2` が親層 (i=1..h)
-- `qC[i-1]`: `(B, T-1, K(i), K(i), K(i-1))`、軸の意味は `(s_t^(i), s_{t-1}^(i), s_t^(i-1))`
+- `s_hat[i]`: `(B, T, K(i))`、Gumbel-Softmax のソフトサンプル `ŝ_t^(i)`
+- `log_marginals[i]`: `(B, T)`、各 `(t, i)` の `logsumexp_{s'}(log p(s'|·) + log p(z|s'))`
+- `q_logits[i]`: `(B, T, K(i))`、`log p(s|·) + log p(z|s)` の生 logits（`softmax` 取れば厳密事後 `q(s|·, z)`）
 
 ### `src/loss.py`
 
 | 関数 | 役割 |
 | --- | --- |
-| `compute_nu(T, h, device)` | 式(5) の `ν(t,i)` テンソル `(T, h+1)` を計算 |
-| `reconstruction_term` | 式(9) `E_q[log p(X|Z)]` を 1-MC サンプルで計算（real/binary 両対応） |
-| `log_p_z_given_s` | 式(10) `E_q[log p(Z|S)]` を `q_N[i]` で重み付け |
-| `log_p_s` | 式(12) `E_q[log p(S)]`：`B*`/`B^(i)`/`A*`/`A^(i)` を `q_N`/`q_V`/`q_H`/`q_C` で重み付けして einsum |
-| `neg_entropy_qZ` | 式(13) `E_q[log q(Z|X)]`（標準ガウシアン微分エントロピー） |
-| `neg_entropy_qS` | 式(14) `E_q[log q(S|X)]`（CVM ベリーフのエントロピー＋ν重み付き qN 項） |
-| `vfe_loss` | 上記を組み合わせ `~L_VFE = -rec - log_pzs - log_ps + elogq_z + elogq_s` |
-| `cvm_consistency_loss` | `q_H, q_V, q_C` を周辺化した分布と `q_N` の二乗誤差ペナルティ |
-| `total_loss` | `L = ~L_VFE + λ * L_CVM` |
-
-サイン規約: 返り値はすべて **最小化対象**。`vfe` を最小化する形に揃えています。
+| `reconstruction_term(x, decoded, data_type)` | PDF 式(13)-(15) の `E_q[log p(X|Z)]` を 1-MC サンプルで計算（real/binary 両対応） |
+| `entropy_qZ_term(logvars)` | PDF 式(11) の `+H[q(Z|X)] = T*d_total/2*(1+log 2π) + 1/2 Σ log σ̃²` |
+| `log_marginal_term(log_marginals)` | PDF 式(11) 末尾の `Σ_t Σ_i log Σ_{s'} p(s'|·) p(z_t^(i)|s')` |
+| `total_loss(x, out, data_type)` | `LossOutput`: `total = -ELBO`（最小化対象）、`elbo`, `rec`, `entropy_qZ`, `log_marg_sum` |
 
 ### `src/train.py`
 
-- `Trainer`: Adam optimiser、勾配クリッピング、`outputs/train_log.jsonl` への JSONL ログ、`best.pt` / `last.pt` 保存
-- `fit(train_loader, val_loader=None)` で学習、ベストモデルの監視値は val があれば val、なければ train
+- `Trainer`: Adam optimiser、勾配クリッピング、JSONL ログ (`outputs/train_log.jsonl`)、`best.pt`/`last.pt` 保存
+- 各エポック開始時に `compute_tau(epoch-1, config)` を計算し `model.set_tau(τ)` で更新
+- 監視値 (best 比較) は val があれば val、なければ train の `total`
 
 ### `src/infer.py`
 
-- `run_inference(model, loader, device, out_dir)`:
-  - `q(Z|X)` の平均ベクトル（連結）と各層 `q_N` 系列を保存
-  - 各層について `argmax q_N(s_t^(i))` を `clusters_layer{i}` として保存
-  - `outputs/infer.npz`（`x`, `recon`, `z_mean_concat`, `qN_layer{i}`, `clusters_layer{i}`）と `infer_summary.json`
+- `run_inference(model, loader, device, out_dir, tau=None)`:
+  - 推論時の τ は明示指定（既定では `tau_end` 相当）
+  - 各サンプルについて以下を保存:
+    - `outputs/infer.npz`:
+      - `x`, `recon`, `z_mean_concat`
+      - `s_hat_layer{i}`: `(N, T, K(i))` Gumbel-Softmax ソフトサンプル
+      - `q_probs_layer{i}`: `(N, T, K(i))` 厳密な `q(s|·, z) = softmax(q_logits)`
+      - `clusters_layer{i}`: `(N, T)` の `argmax q_probs_layer{i}`（整数コード）
+    - `outputs/infer_summary.json`: メタ情報（`tau_used` を含む）
 
 ### `run.py`
 
@@ -116,10 +122,11 @@ pip install -r requirements.txt
 
 ```bash
 python run.py --mode synthetic --h 2 --K 8 4 2 --d0 4 \
-    --epochs 5 --batch-size 16 --n-sequences 64 --syn-seq-len 30 --syn-feature-dim 8
+    --epochs 5 --batch-size 16 --n-sequences 64 --syn-seq-len 30 --syn-feature-dim 8 \
+    --tau-start 1.0 --tau-end 0.5
 ```
 
-学習ログは `outputs/train_log.jsonl`、推論結果は `outputs/infer.npz` と `outputs/infer_summary.json` に保存されます。
+学習ログは `outputs/train_log.jsonl`（各エポックの `total / elbo / rec / entropy_qZ / log_marg_sum / tau` を JSONL 出力）、推論結果は `outputs/infer.npz` と `outputs/infer_summary.json` に保存されます。
 
 合成データを保存しておきたい場合:
 
@@ -134,7 +141,8 @@ python run.py --mode synthetic --save-data data/synthetic.npz \
 python run.py --mode train \
     --data-path data/sample.csv --data-type real --seq-len 50 \
     --h 1 --K 6 3 --d0 4 \
-    --lr 1e-3 --epochs 30 --batch-size 32 --lambda-cvm 1.0
+    --lr 1e-3 --epochs 30 --batch-size 32 \
+    --tau-start 1.0 --tau-end 0.3
 ```
 
 ### 学習済みモデルで推論
@@ -151,50 +159,54 @@ python run.py --mode infer \
 | `--h` | 階層深さ。層は 0..h | 2 |
 | `--K` | 各層クラスタ数。長さは `h+1` | `8 4 2` |
 | `--d0` | 層 0 の潜在次元（層 i は `d0 * 2^(i-1)`、i=0 は `d0`） | 4 |
-| `--enc-hidden` / `--belief-hidden` / `--dec-hidden` | 各 NN の隠れ次元 | 64 |
+| `--enc-hidden` / `--dec-hidden` | Encoder / Decoder の隠れ次元 | 64 |
 | `--lr` / `--epochs` / `--batch-size` / `--grad-clip` | 最適化設定 | 1e-3 / 20 / 16 / 5.0 |
-| `--lambda-cvm` | CVM 整合性ペナルティの重み λ | 1.0 |
+| `--tau-start` | Gumbel-Softmax の初期温度 | 1.0 |
+| `--tau-end` | Gumbel-Softmax の最終 (床) 温度 | 0.5 |
+| `--tau-anneal-rate` | 指数減衰の率 (None なら自動) | None |
 | `--data-type` | `real` (Gaussian) か `binary` (Bernoulli) | `real` |
 | `--seed` / `--device` / `--out-dir` | 再現性・出力先 | 0 / `auto` / `outputs` |
 
 ## 数式と実装の対応
 
-| 論文記号 | 実装 |
+| 論文記号 / 式 | 実装 |
 | --- | --- |
-| `B*`, `A*` | `GenerativeParams.B_root_logits`, `A_root_logits` (`log_softmax` で正規化) |
-| `B^(i)` | `GenerativeParams.B_logits[i-1]` (`(K(i-1), K(i))`) |
-| `A^(i)` | `GenerativeParams.A_logits[i-1]` (`(K(i-1), K(i), K(i))`、最後の軸が現状態) |
-| `μ_k^(i), log σ_k^(i)²` | `GenerativeParams.mu[i]`, `log_sigma2[i]` |
-| `μ̃_t^(i), log σ̃_t^(i)²` | `Encoder` の `mu_heads[i]`, `logvar_heads[i]` 出力 |
-| `q_N(s_t^(i))` | `BeliefNetworks.qN_heads[i]` の softmax (`(B,T,K(i))`) |
-| `q_H(s_t^(0), s_{t-1}^(0))` | `BeliefNetworks.qH_head` (`(B,T-1,K0,K0)`) |
-| `q_V(s_1^(i), s_1^(i-1))` | `BeliefNetworks.qV_heads[i-1]` (`(B,K(i),K(i-1))`) |
-| `q_C(s_t^(i), s_{t-1}^(i), s_t^(i-1))` | `BeliefNetworks.qC_heads[i-1]` (`(B,T-1,K(i),K(i),K(i-1))`) |
-| 式(6) `~L_VFE` | `loss.vfe_loss` |
-| `L_CVM` | `loss.cvm_consistency_loss` |
-| `L = ~L_VFE + λ L_CVM` | `loss.total_loss` |
+| 式(4) `q(z_t^(i)|X) = N(μ̃, σ̃²I)` | `Encoder` の `mu_heads[i]`, `logvar_heads[i]` |
+| 式(3) `q(s|·, z) ∝ p(s|·) p(z|s)` | `HierarchicalGumbelSampler` 内の `logits = log p(s|·) + log p(z|s)` (`softmax` で厳密事後) |
+| 式(11) の `p(s'|·)` 4 ケース | `_compute_log_prior` の if 分岐 |
+| 　`t=1, i=0`: `B*` | `gen.log_B_root()` |
+| 　`t=1, i>0`: `ŝ_t^(i-1)^T B^(i)` | `logsumexp(log ŝ_t^(i-1) + log B^(i))` |
+| 　`t>1, i=0`: `ŝ_{t-1}^(0)^T A*` | `logsumexp(log ŝ_{t-1}^(0) + log A*)` |
+| 　`t>1, i>0`: `ŝ_t^(i-1)^T A^(i) ŝ_{t-1}^(i)` | `logsumexp((log ŝ_parent + log ŝ_prev + log A^(i)).flatten)` |
+| 式(12) Gumbel-Softmax | `F.gumbel_softmax(logits, tau, hard=False)` |
+| 式(13)-(15) `E_q[log p(X|Z)]` | `loss.reconstruction_term` |
+| 式(11) `+H[q(Z|X)]` | `loss.entropy_qZ_term` |
+| 式(11) 末尾 `log Σ p(s'|·) p(z|s')` | `HierarchicalGumbelSampler` の `logsumexp(logits)` を `loss.log_marginal_term` で集計 |
+| 損失 `-L_ELBO` | `loss.total_loss` の `total` フィールド |
 
 ## 出力ファイル
 
 - `outputs/best.pt` / `outputs/last.pt`: モデル状態 + `Config` 辞書 (`load_checkpoint` で復元)
-- `outputs/train_log.jsonl`: エポックごとの `total / vfe / cvm / rec` 平均
+- `outputs/train_log.jsonl`: エポックごとの `epoch / split / tau / total / elbo / rec / entropy_qZ / log_marg_sum`
 - `outputs/infer.npz`:
   - `x`: 入力 `(N, T, D)`
-  - `recon`: 再構成（real なら `μ_x`、binary なら `sigmoid(logits)`)
-  - `z_mean_concat`: `q(Z|X)` の平均ベクトルを連結したもの `(N, T, d_total)`
-  - `qN_layer{i}`: `(N, T, K(i))` の posterior probabilities
-  - `clusters_layer{i}`: `(N, T)` の最尤クラスタ ID
-- `outputs/infer_summary.json`: メタ情報
+  - `recon`: 再構成（real なら `μ_x`、binary なら `sigmoid(logits)`）
+  - `z_mean_concat`: `q(Z|X)` のリパラメータ化サンプルを連結したもの `(N, T, d_total)`
+  - `s_hat_layer{i}`: `(N, T, K(i))` Gumbel-Softmax ソフトサンプル
+  - `q_probs_layer{i}`: `(N, T, K(i))` 厳密な事後確率 `softmax(log p(s|·) + log p(z|s))`
+  - `clusters_layer{i}`: `(N, T)` `argmax q_probs_layer{i}`（整数クラスタ ID）
+- `outputs/infer_summary.json`: メタ情報（`tau_used` を含む）
 
 ## トラブルシューティング
 
-- `--K` の長さが `h+1` でないと `ValueError`。
-- `T` が 1 の場合 `q_H` / `q_C` 系の項は全て無効化されます（境界条件）。
-- 学習が発散する場合は `--lambda-cvm` を 0.1〜0.5 に下げる、`--lr` を `5e-4` 以下にする、`--enc-hidden` などを小さくする等を試してください。
-- `data_type=binary` の場合は入力値が `[0,1]` であることを確認してください（`load_dataset` は値域を正規化しません）。
+- `--K` の長さが `h+1` でないと `ValueError`
+- `--tau-start <= --tau-end` を指定すると τ は固定値 `tau_start` になります（アニールしない）
+- 学習が発散する場合は `--lr` を `5e-4` 以下にする、`--tau-end` を `0.3-0.7` 程度に上げる、`--enc-hidden` などを小さくする等を試してください
+- `data_type=binary` の場合は入力値が `[0,1]` であることを確認してください（`load_dataset` は値域を正規化しません）
 
 ## スコープ外（未実装）
 
 - 分散学習・大規模データ向け最適化
 - ハイパラ探索 (Optuna 等)
+- ハード ST-Gumbel-Softmax (将来 `--gs-hard` フラグで追加可能)
 - 高度な可視化（最低限の数値ログのみ）

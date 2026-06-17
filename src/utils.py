@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import random
 from dataclasses import asdict, dataclass, field
@@ -20,9 +21,8 @@ class Config:
     K_list: List[int] = field(default_factory=lambda: [8, 4, 2])
     d0: int = 4
 
-    # Encoder / decoder / belief net hidden size
+    # Encoder / decoder hidden size
     enc_hidden: int = 64
-    belief_hidden: int = 64
     dec_hidden: int = 64
 
     # Optimisation
@@ -30,8 +30,12 @@ class Config:
     epochs: int = 20
     batch_size: int = 16
     grad_clip: float = 5.0
-    lambda_cvm: float = 1.0
     n_mc_samples: int = 1
+
+    # Gumbel-Softmax temperature annealing
+    tau_start: float = 1.0
+    tau_end: float = 0.5
+    tau_anneal_rate: Optional[float] = None  # auto from epochs when None
 
     # Data
     data_type: str = "real"
@@ -56,6 +60,26 @@ class Config:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def compute_tau(epoch: int, config: Config) -> float:
+    """Exponential decay of the Gumbel-Softmax temperature.
+
+    Uses ``tau(epoch) = max(tau_end, tau_start * exp(-rate * epoch))``. When
+    ``config.tau_anneal_rate`` is ``None`` we pick the rate so that
+    ``tau(config.epochs) == tau_end`` exactly.
+    """
+    tau_start = max(config.tau_start, 1e-8)
+    tau_end = max(config.tau_end, 1e-8)
+    if tau_end >= tau_start:
+        return tau_start
+
+    rate = config.tau_anneal_rate
+    if rate is None:
+        epochs = max(int(config.epochs), 1)
+        rate = -math.log(tau_end / tau_start) / epochs
+    decayed = tau_start * math.exp(-rate * max(epoch, 0))
+    return float(max(tau_end, decayed))
 
 
 def set_seed(seed: int) -> None:
@@ -93,6 +117,7 @@ def load_checkpoint(path: str, map_location: Optional[str] = None) -> dict:
 
 __all__ = [
     "Config",
+    "compute_tau",
     "set_seed",
     "get_device",
     "ensure_dir",

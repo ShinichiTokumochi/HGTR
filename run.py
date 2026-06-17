@@ -46,14 +46,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--d0", type=int, default=4, help="Latent dimension at layer 0")
 
     p.add_argument("--enc-hidden", type=int, default=64)
-    p.add_argument("--belief-hidden", type=int, default=64)
     p.add_argument("--dec-hidden", type=int, default=64)
 
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--epochs", type=int, default=20)
     p.add_argument("--batch-size", type=int, default=16)
-    p.add_argument("--lambda-cvm", type=float, default=1.0)
     p.add_argument("--grad-clip", type=float, default=5.0)
+
+    p.add_argument("--tau-start", type=float, default=1.0,
+                   help="Initial Gumbel-Softmax temperature")
+    p.add_argument("--tau-end", type=float, default=0.5,
+                   help="Final (floor) Gumbel-Softmax temperature")
+    p.add_argument("--tau-anneal-rate", type=float, default=None,
+                   help="Exponential decay rate for tau. If unset, computed from epochs")
 
     p.add_argument("--n-sequences", type=int, default=128, help="Synthetic mode only")
     p.add_argument("--syn-seq-len", type=int, default=30, help="Synthetic mode only")
@@ -76,13 +81,14 @@ def build_config(args: argparse.Namespace, feature_dim: int, seq_len: int) -> Co
         K_list=list(args.K),
         d0=args.d0,
         enc_hidden=args.enc_hidden,
-        belief_hidden=args.belief_hidden,
         dec_hidden=args.dec_hidden,
         lr=args.lr,
         epochs=args.epochs,
         batch_size=args.batch_size,
         grad_clip=args.grad_clip,
-        lambda_cvm=args.lambda_cvm,
+        tau_start=args.tau_start,
+        tau_end=args.tau_end,
+        tau_anneal_rate=args.tau_anneal_rate,
         data_type=args.data_type,
         feature_dim=feature_dim,
         seq_len=seq_len,
@@ -98,9 +104,9 @@ def build_model(config: Config) -> HGTR:
         K_list=config.K_list,
         d0=config.d0,
         enc_hidden=config.enc_hidden,
-        belief_hidden=config.belief_hidden,
         dec_hidden=config.dec_hidden,
         data_type=config.data_type,
+        tau=config.tau_start,
     )
 
 
@@ -143,7 +149,7 @@ def main() -> None:
         model = build_model(config)
         model.load_state_dict(ckpt["model_state"])
         loader = make_dataloader(bundle, batch_size=args.batch_size, shuffle=False)
-        result = run_inference(model, loader, device, out_dir=args.out_dir)
+        result = run_inference(model, loader, device, out_dir=args.out_dir, tau=config.tau_end)
         print(json.dumps(result["summary_obj"], indent=2))
         return
 
@@ -163,7 +169,10 @@ def main() -> None:
         print(f"Saved synthetic dataset to {args.save_data}")
 
     model = build_model(config)
-    print(f"Model: layer_dims={model.layer_dims} d_total={model.d_total} K_list={model.K_list}")
+    print(
+        f"Model: layer_dims={model.layer_dims} d_total={model.d_total} "
+        f"K_list={model.K_list} tau_start={config.tau_start} tau_end={config.tau_end}"
+    )
 
     loader = make_dataloader(bundle, batch_size=config.batch_size, shuffle=True)
     trainer = Trainer(model, config, device=device, out_dir=args.out_dir)
@@ -171,7 +180,7 @@ def main() -> None:
     print(f"Training finished. best_loss={history['best_loss']:.4f} ckpt={history['best_path']}")
 
     eval_loader = make_dataloader(bundle, batch_size=config.batch_size, shuffle=False)
-    result = run_inference(model, eval_loader, device, out_dir=args.out_dir)
+    result = run_inference(model, eval_loader, device, out_dir=args.out_dir, tau=config.tau_end)
     print(json.dumps(result["summary_obj"], indent=2))
 
 

@@ -1,9 +1,10 @@
-"""HGTR model: encoder, belief networks, decoder, and generative parameters.
+"""HGTR model: encoder, decoder, generative parameters and Gumbel-Softmax sampler.
 
-This module implements the neural networks that parameterise the variational
-posteriors q(Z|X) and q(S|X), as well as the learnable generative parameters
-of the hierarchical Markov chain and Gaussian emissions described in the
-HGTR paper.
+This module implements the SGVB + Gumbel-Softmax formulation of HGTR
+(paper Section 2.1 and equations (1)-(12)). The variational posterior
+factorises as q(Z, S|X) = q(Z|X) q(S|Z) where q(s_t^(i)|·, z_t^(i)) is the
+analytic posterior under the prior, sampled with the Gumbel-Softmax
+relaxation to remain differentiable.
 
 Shapes used throughout:
     B = batch size
@@ -16,6 +17,7 @@ Shapes used throughout:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
 
@@ -24,13 +26,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+LOG_2PI = math.log(2.0 * math.pi)
+
+
 # ---------------------------------------------------------------------------
 # Encoder & Decoder
 # ---------------------------------------------------------------------------
 
 
 class SequenceFeatureExtractor(nn.Module):
-    """BiLSTM feature extractor used by both the encoder and belief nets."""
+    """BiLSTM feature extractor used by the encoder."""
 
     def __init__(self, input_dim: int, hidden: int, num_layers: int = 1):
         super().__init__()
@@ -51,7 +56,7 @@ class SequenceFeatureExtractor(nn.Module):
 class Encoder(nn.Module):
     """Encoder g_phi producing per-layer Gaussian posteriors q(z_t^(i)|X).
 
-    Implements equation (2) of the paper.
+    Implements equation (4) of the paper.
     """
 
     def __init__(
@@ -103,100 +108,6 @@ class Decoder(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# Belief networks for q(S|X) under the cluster variation method
-# ---------------------------------------------------------------------------
-
-
-class BeliefNetworks(nn.Module):
-    """Networks producing qN, qH, qV, qC under the CVM approximation.
-
-    All beliefs share a BiLSTM feature backbone over the input sequence.
-    Per-position concatenations of the relevant feature slices feed into
-    small MLP heads that emit logits which are then normalised via softmax
-    over the appropriate joint dimensions.
-    """
-
-    def __init__(
-        self,
-        feature_dim: int,
-        K_list: List[int],
-        hidden: int = 64,
-    ):
-        super().__init__()
-        self.K_list = list(K_list)
-        self.h = len(K_list) - 1
-        self.feature_extractor = SequenceFeatureExtractor(feature_dim, hidden)
-        F_dim = self.feature_extractor.out_dim
-
-        # qN heads (per layer): (B, T, F) -> (B, T, K(i))
-        self.qN_heads = nn.ModuleList([self._mlp(F_dim, hidden, K) for K in K_list])
-
-        # qH head over root layer pairs (s_t^(0), s_{t-1}^(0)) for t=2..T
-        # Input: concat of feats[t-1] and feats[t] -> (B, T-1, 2F)
-        self.qH_head = self._mlp(2 * F_dim, hidden, K_list[0] * K_list[0])
-
-        # qV heads (i=1..h): pair (s_1^(i), s_1^(i-1)). Input: feats[0] -> (B, F)
-        self.qV_heads = nn.ModuleList(
-            [self._mlp(F_dim, hidden, K_list[i] * K_list[i - 1]) for i in range(1, self.h + 1)]
-        )
-
-        # qC heads (i=1..h): triple (s_t^(i), s_{t-1}^(i), s_t^(i-1)) for t=2..T
-        # Input: concat of feats[t-1], feats[t] -> (B, T-1, 2F)
-        self.qC_heads = nn.ModuleList(
-            [self._mlp(2 * F_dim, hidden, K_list[i] * K_list[i] * K_list[i - 1]) for i in range(1, self.h + 1)]
-        )
-
-    @staticmethod
-    def _mlp(in_dim: int, hidden: int, out_dim: int) -> nn.Sequential:
-        return nn.Sequential(
-            nn.Linear(in_dim, hidden),
-            nn.Tanh(),
-            nn.Linear(hidden, out_dim),
-        )
-
-    def forward(self, x: torch.Tensor) -> Dict[str, object]:
-        feats = self.feature_extractor(x)  # (B, T, F)
-        B, T, _ = feats.shape
-
-        qN: List[torch.Tensor] = []
-        for head, K in zip(self.qN_heads, self.K_list):
-            logits = head(feats)  # (B, T, K)
-            qN.append(F.softmax(logits, dim=-1))
-
-        if T >= 2:
-            pair_feats = torch.cat([feats[:, :-1], feats[:, 1:]], dim=-1)  # (B, T-1, 2F)
-            qH_logits = self.qH_head(pair_feats)  # (B, T-1, K0*K0)
-            K0 = self.K_list[0]
-            qH = F.softmax(qH_logits, dim=-1).view(B, T - 1, K0, K0)
-
-            qC: List[torch.Tensor] = []
-            for idx, head in enumerate(self.qC_heads, start=1):
-                K_i = self.K_list[idx]
-                K_im1 = self.K_list[idx - 1]
-                qc_logits = head(pair_feats)  # (B, T-1, K_i*K_i*K_im1)
-                qc = F.softmax(qc_logits, dim=-1).view(B, T - 1, K_i, K_i, K_im1)
-                qC.append(qc)
-        else:
-            K0 = self.K_list[0]
-            qH = feats.new_zeros(B, 0, K0, K0)
-            qC = []
-            for idx in range(1, self.h + 1):
-                K_i = self.K_list[idx]
-                K_im1 = self.K_list[idx - 1]
-                qC.append(feats.new_zeros(B, 0, K_i, K_i, K_im1))
-
-        first_feats = feats[:, 0]  # (B, F)
-        qV: List[torch.Tensor] = []
-        for idx, head in enumerate(self.qV_heads, start=1):
-            K_i = self.K_list[idx]
-            K_im1 = self.K_list[idx - 1]
-            qv_logits = head(first_feats)  # (B, K_i*K_im1)
-            qV.append(F.softmax(qv_logits, dim=-1).view(B, K_i, K_im1))
-
-        return {"qN": qN, "qH": qH, "qV": qV, "qC": qC}
-
-
-# ---------------------------------------------------------------------------
 # Generative parameters of the hierarchical Markov chain & Gaussian emission
 # ---------------------------------------------------------------------------
 
@@ -237,13 +148,188 @@ class GenerativeParams(nn.Module):
         return F.log_softmax(self.A_root_logits, dim=-1)
 
     def log_B(self, i: int) -> torch.Tensor:
+        """log B^(i) of shape (K(i-1), K(i)), normalised over the last dim."""
         return F.log_softmax(self.B_logits[i - 1], dim=-1)
 
     def log_A(self, i: int) -> torch.Tensor:
+        """log A^(i) of shape (K(i-1), K(i), K(i)), normalised over the last dim."""
         return F.log_softmax(self.A_logits[i - 1], dim=-1)
 
     def gaussian_params(self, i: int) -> Tuple[torch.Tensor, torch.Tensor]:
         return self.mu[i], torch.clamp(self.log_sigma2[i], min=-8.0, max=8.0)
+
+
+# ---------------------------------------------------------------------------
+# Hierarchical Gumbel-Softmax sampler
+# ---------------------------------------------------------------------------
+
+
+def _gaussian_log_prob_per_state(
+    z: torch.Tensor, mu_p: torch.Tensor, log_sigma2_p: torch.Tensor
+) -> torch.Tensor:
+    """log p(z | s = k) for each cluster k, fully summed over the latent dim.
+
+    Args:
+        z: (B, T, d)
+        mu_p: (K, d)
+        log_sigma2_p: (K, d)
+
+    Returns:
+        Tensor of shape (B, T, K).
+    """
+    var_p = torch.exp(log_sigma2_p)                 # (K, d)
+    diff = z.unsqueeze(2) - mu_p.unsqueeze(0).unsqueeze(0)  # (B, T, K, d)
+    sq = (diff ** 2) / var_p.unsqueeze(0).unsqueeze(0)      # (B, T, K, d)
+    log_var_sum = log_sigma2_p.sum(dim=-1).unsqueeze(0).unsqueeze(0)  # (1, 1, K)
+    d = z.shape[-1]
+    return -0.5 * (d * LOG_2PI + log_var_sum + sq.sum(dim=-1))
+
+
+class HierarchicalGumbelSampler(nn.Module):
+    """Recursive Gumbel-Softmax sampler over hierarchy and time.
+
+    Given the encoder outputs `mus`, `logvars` (per layer) and the generative
+    parameters, this module samples `z_t^(i)` via the standard reparameterisation
+    and `s_t^(i)` via Gumbel-Softmax with logits
+
+        logits_t^(i)(k) = log p(s = k | .) + log p(z_t^(i) | s = k)
+
+    where the prior conditional ``p(s|·)`` is computed from already-sampled
+    soft samples at the parent layer (i-1, same t) and the previous timestep
+    (same i, t-1) following equation (11) of the paper. ``log_marginal_t^(i)
+    = logsumexp_s logits_t^(i)`` is recorded for the ELBO.
+    """
+
+    def __init__(self, K_list: List[int], layer_dims: List[int], tau: float = 1.0):
+        super().__init__()
+        self.K_list = list(K_list)
+        self.h = len(K_list) - 1
+        self.layer_dims = list(layer_dims)
+        self.tau = float(tau)
+
+    def set_tau(self, tau: float) -> None:
+        self.tau = float(tau)
+
+    @staticmethod
+    def _safe_log(p: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
+        return torch.log(p.clamp(min=eps))
+
+    def forward(
+        self,
+        mus: List[torch.Tensor],
+        logvars: List[torch.Tensor],
+        gen: GenerativeParams,
+    ) -> Dict[str, List[torch.Tensor]]:
+        B, T, _ = mus[0].shape
+        device = mus[0].device
+
+        # 1. Reparameterise z_t^(i) (independent across (t, i)).
+        z_samples: List[torch.Tensor] = []
+        for mu, logvar in zip(mus, logvars):
+            std = torch.exp(0.5 * logvar)
+            eps = torch.randn_like(std)
+            z_samples.append(mu + std * eps)
+
+        # 2. Recursively sample s_t^(i) top-down (i=0..h), then over time.
+        s_hat: List[torch.Tensor] = []
+        log_marginals: List[torch.Tensor] = []
+        q_logits_list: List[torch.Tensor] = []
+
+        for i in range(self.h + 1):
+            K_i = self.K_list[i]
+            mu_p_i, log_sigma2_p_i = gen.gaussian_params(i)
+            log_pz_given_s = _gaussian_log_prob_per_state(z_samples[i], mu_p_i, log_sigma2_p_i)
+            # log_pz_given_s: (B, T, K_i)
+
+            s_per_t: List[torch.Tensor] = []
+            log_marg_per_t: List[torch.Tensor] = []
+            logits_per_t: List[torch.Tensor] = []
+
+            prev_s_same_layer: torch.Tensor = mus[0].new_zeros(B, K_i)  # placeholder
+
+            for t in range(T):
+                log_p_prior = self._compute_log_prior(
+                    i=i,
+                    t=t,
+                    B=B,
+                    K_i=K_i,
+                    device=device,
+                    s_hat_parent=s_hat[i - 1] if i > 0 else None,
+                    s_hat_prev=prev_s_same_layer if t > 0 else None,
+                    gen=gen,
+                )  # (B, K_i)
+
+                logits = log_p_prior + log_pz_given_s[:, t, :]  # (B, K_i)
+                log_marg = torch.logsumexp(logits, dim=-1)       # (B,)
+                s_hat_t = F.gumbel_softmax(logits, tau=self.tau, hard=False, dim=-1)  # (B, K_i)
+
+                s_per_t.append(s_hat_t)
+                log_marg_per_t.append(log_marg)
+                logits_per_t.append(logits)
+                prev_s_same_layer = s_hat_t
+
+            s_hat_i = torch.stack(s_per_t, dim=1)        # (B, T, K_i)
+            log_marg_i = torch.stack(log_marg_per_t, 1)  # (B, T)
+            logits_i = torch.stack(logits_per_t, dim=1)  # (B, T, K_i)
+            s_hat.append(s_hat_i)
+            log_marginals.append(log_marg_i)
+            q_logits_list.append(logits_i)
+
+        return {
+            "z": z_samples,
+            "s_hat": s_hat,
+            "log_marginals": log_marginals,
+            "q_logits": q_logits_list,
+        }
+
+    def _compute_log_prior(
+        self,
+        i: int,
+        t: int,
+        B: int,
+        K_i: int,
+        device: torch.device,
+        s_hat_parent: torch.Tensor,
+        s_hat_prev: torch.Tensor,
+        gen: GenerativeParams,
+    ) -> torch.Tensor:
+        """Compute log p(s'|·) of shape (B, K(i)) for one (i, t)."""
+        if i == 0 and t == 0:
+            return gen.log_B_root().unsqueeze(0).expand(B, -1)
+
+        if i == 0 and t > 0:
+            # log p(s'|·) = logsumexp_k (log s_prev[k] + log A*[k, s'])
+            log_s_prev = self._safe_log(s_hat_prev)                  # (B, K0)
+            log_A_root = gen.log_A_root()                            # (K0, K0)
+            return torch.logsumexp(
+                log_s_prev.unsqueeze(-1) + log_A_root.unsqueeze(0),
+                dim=1,
+            )
+
+        if i > 0 and t == 0:
+            # log p(s'|·) = logsumexp_k (log s_parent[k] + log B^(i)[k, s'])
+            log_s_parent = self._safe_log(s_hat_parent[:, t, :])     # (B, K_im1)
+            log_B_i = gen.log_B(i)                                   # (K_im1, K_i)
+            return torch.logsumexp(
+                log_s_parent.unsqueeze(-1) + log_B_i.unsqueeze(0),
+                dim=1,
+            )
+
+        # i > 0 and t > 0: log p(s'|·) = logsumexp over (k', k'') of
+        #     log s_parent[k''] + log s_prev[k'] + log A^(i)[k'', k', s']
+        log_s_parent = self._safe_log(s_hat_parent[:, t, :])  # (B, K_im1)
+        log_s_prev = self._safe_log(s_hat_prev)               # (B, K_i)
+        log_A_i = gen.log_A(i)                                # (K_im1, K_i, K_i)
+        # Combine: (B, K_im1, K_i, K_i) flattened over (K_im1, K_i)
+        combined = (
+            log_s_parent.unsqueeze(-1).unsqueeze(-1)  # (B, K_im1, 1, 1)
+            + log_s_prev.unsqueeze(1).unsqueeze(-1)   # (B, 1, K_i, 1)
+            + log_A_i.unsqueeze(0)                    # (1, K_im1, K_i, K_i)
+        )                                              # (B, K_im1, K_i, K_i)
+        K_im1 = log_s_parent.shape[-1]
+        K_prev = log_s_prev.shape[-1]
+        flat = combined.reshape(B, K_im1 * K_prev, K_i)
+        return torch.logsumexp(flat, dim=1)                   # (B, K_i)
 
 
 # ---------------------------------------------------------------------------
@@ -258,14 +344,13 @@ class HGTROutput:
     z: List[torch.Tensor]
     z_concat: torch.Tensor
     decoded: Dict[str, torch.Tensor]
-    qN: List[torch.Tensor]
-    qH: torch.Tensor
-    qV: List[torch.Tensor]
-    qC: List[torch.Tensor]
+    s_hat: List[torch.Tensor]
+    log_marginals: List[torch.Tensor]
+    q_logits: List[torch.Tensor]
 
 
 class HGTR(nn.Module):
-    """Hierarchical Granularity Transition Representation model."""
+    """Hierarchical Granularity Transition Representation model with Gumbel-Softmax."""
 
     def __init__(
         self,
@@ -273,9 +358,9 @@ class HGTR(nn.Module):
         K_list: List[int],
         d0: int,
         enc_hidden: int = 64,
-        belief_hidden: int = 64,
         dec_hidden: int = 64,
         data_type: str = "real",
+        tau: float = 1.0,
     ):
         super().__init__()
         if len(K_list) < 1:
@@ -290,43 +375,36 @@ class HGTR(nn.Module):
         self.d_total = sum(self.layer_dims)
 
         self.encoder = Encoder(feature_dim, self.layer_dims, hidden=enc_hidden)
-        self.beliefs = BeliefNetworks(feature_dim, self.K_list, hidden=belief_hidden)
         self.decoder = Decoder(self.d_total, feature_dim, hidden=dec_hidden, data_type=data_type)
         self.gen = GenerativeParams(self.K_list, self.layer_dims)
+        self.sampler = HierarchicalGumbelSampler(self.K_list, self.layer_dims, tau=tau)
 
-    def reparam(self, mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
-        std = torch.exp(0.5 * logvar)
-        eps = torch.randn_like(std)
-        return mu + eps * std
+    def set_tau(self, tau: float) -> None:
+        self.sampler.set_tau(tau)
 
-    def forward(self, x: torch.Tensor, sample: bool = True) -> HGTROutput:
+    def forward(self, x: torch.Tensor) -> HGTROutput:
         mus, logvars = self.encoder(x)
-        zs: List[torch.Tensor] = []
-        for mu, logvar in zip(mus, logvars):
-            z = self.reparam(mu, logvar) if sample else mu
-            zs.append(z)
-        z_concat = torch.cat(zs, dim=-1)  # (B, T, d_total)
+        sample = self.sampler(mus, logvars, self.gen)
+        z = sample["z"]
+        z_concat = torch.cat(z, dim=-1)
         decoded = self.decoder(z_concat)
-
-        beliefs = self.beliefs(x)
         return HGTROutput(
             mus=mus,
             logvars=logvars,
-            z=zs,
+            z=z,
             z_concat=z_concat,
             decoded=decoded,
-            qN=beliefs["qN"],
-            qH=beliefs["qH"],
-            qV=beliefs["qV"],
-            qC=beliefs["qC"],
+            s_hat=sample["s_hat"],
+            log_marginals=sample["log_marginals"],
+            q_logits=sample["q_logits"],
         )
 
 
 __all__ = [
     "Encoder",
     "Decoder",
-    "BeliefNetworks",
     "GenerativeParams",
+    "HierarchicalGumbelSampler",
     "HGTR",
     "HGTROutput",
 ]
