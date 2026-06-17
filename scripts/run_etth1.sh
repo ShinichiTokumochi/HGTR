@@ -16,8 +16,8 @@ CSV_PATH="${CSV_PATH:-data/ETTh1.csv}"
 NPY_PATH="${NPY_PATH:-data/ETTh1_features.npy}"
 META_PATH="${META_PATH:-data/ETTh1_preprocess.json}"
 OUT_DIR="${OUT_DIR:-outputs/ETTh1}"
-SEQ_LEN="${SEQ_LEN:-168}"
-EPOCHS="${EPOCHS:-30}"
+SEQ_LEN="${SEQ_LEN:-1024}"
+EPOCHS="${EPOCHS:-500}"
 SEED="${SEED:-0}"
 DEVICE="${DEVICE:-auto}"
 BATCH_SIZE="${BATCH_SIZE:-16}"
@@ -39,7 +39,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 echo "==> Preprocessing ${CSV_PATH}"
-python - "$CSV_PATH" "$NPY_PATH" "$META_PATH" <<'PY'
+uv run python - "$CSV_PATH" "$NPY_PATH" "$META_PATH" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -91,14 +91,14 @@ COMMON_ARGS=(
 if [[ "$MODE" == "infer" ]]; then
   CKPT="${CKPT:-$OUT_DIR/best.pt}"
   echo "==> Running inference with ${CKPT}"
-  python run.py --mode infer \
+  uv run python run.py --mode infer \
     --ckpt "$CKPT" \
     "${COMMON_ARGS[@]}" \
     "${EXTRA_ARGS[@]}"
 else
   echo "==> Training HGTR on ETTh1"
-  python run.py --mode train \
-    --h 2 --K 8 4 2 --d0 4 \
+  uv run python run.py --mode train \
+    --h 1 --K 4 4 --d0 1 \
     --epochs "$EPOCHS" \
     "${COMMON_ARGS[@]}" \
     "${EXTRA_ARGS[@]}"

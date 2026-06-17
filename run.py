@@ -42,7 +42,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seq-len", type=int, default=None, help="Chunk length when loading 2-D data")
 
     p.add_argument("--h", type=int, default=2, help="Max hierarchy depth (layers indexed 0..h)")
-    p.add_argument("--K", type=int, nargs="+", default=[8, 4, 2], help="Cluster counts per layer")
+    p.add_argument("--K", type=int, nargs="+", default=[4, 4, 4], help="Cluster counts per layer")
     p.add_argument("--d0", type=int, default=4, help="Latent dimension at layer 0")
 
     p.add_argument("--enc-hidden", type=int, default=64)
@@ -53,9 +53,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--grad-clip", type=float, default=5.0)
 
-    p.add_argument("--tau-start", type=float, default=1.0,
+    p.add_argument("--tau-start", type=float, default=0.5,
                    help="Initial Gumbel-Softmax temperature")
-    p.add_argument("--tau-end", type=float, default=0.5,
+    p.add_argument("--tau-end", type=float, default=0.001,
                    help="Final (floor) Gumbel-Softmax temperature")
     p.add_argument("--tau-anneal-rate", type=float, default=None,
                    help="Exponential decay rate for tau. If unset, computed from epochs")

@@ -371,7 +371,8 @@ class HGTR(nn.Module):
         self.feature_dim = feature_dim
         self.data_type = data_type
 
-        self.layer_dims = [d0] + [d0 * (2 ** (i - 1)) for i in range(1, self.h + 1)]
+        #self.layer_dims = [d0] + [d0 * (2 ** (i - 1)) for i in range(1, self.h + 1)]
+        self.layer_dims = [d0] * (self.h + 1)
         self.d_total = sum(self.layer_dims)
 
         self.encoder = Encoder(feature_dim, self.layer_dims, hidden=enc_hidden)

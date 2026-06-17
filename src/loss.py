@@ -60,8 +60,8 @@ def entropy_qZ_term(logvars: List[torch.Tensor]) -> torch.Tensor:
     for logvar in logvars:
         T = logvar.shape[-2]
         d = logvar.shape[-1]
-        const = 0.5 * d * T * (1.0 + LOG_2PI)
-        out = out + const + 0.5 * logvar.sum(dim=(-1, -2))
+        #const = 0.5 * d * T * (1.0 + LOG_2PI)
+        out = out + 0.5 * logvar.sum(dim=(-1, -2))
     return out
 
 

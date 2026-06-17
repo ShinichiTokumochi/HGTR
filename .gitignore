@@ -1,2 +1,6 @@
 __pycache__/
 **.pdf
+data/**.csv
+data/**.npy
+data/**.json
+outputs/**
